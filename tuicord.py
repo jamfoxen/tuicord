@@ -175,7 +175,7 @@ def render_markdown(text):
 
 def line(author, text, ts, url=None, nonce=None):
     if author == SYS:
-        return Text.assemble((ts.rjust(5), "bright_black"), "  ", ("— " + text, "italic bright_black"))
+        return Text.assemble((ts.rjust(5), "bright_black"), "  ", ("— " + text, "italic green"))
     shown = author if len(author) <= 20 else author[:19] + "…"
     out = Text.assemble((ts.rjust(5), "bright_black"), "  ", username(author, shown), "  ")
     start = len(out)
@@ -362,7 +362,7 @@ def parse_profile(d):
 
 
 SYS = "\x00system"  # sentinel author for system messages (not a real username)
-SYSTEM_TYPES = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+NORMAL_TYPES = {0, 19, 20, 23}  # default, reply, slash-command, context-menu: everything else is a system message
 
 
 def system_text(m):
@@ -377,7 +377,7 @@ def system_text(m):
         5: f"{who} changed the icon",
         6: f"{who} pinned a message to this channel",
         7: f"{who} joined",
-    }.get(m.get("type"), f"{who}: unsupported system message")
+    }.get(m.get("type")) or m.get("content") or f"{who} sent a system message"
 
 
 def embed_text(embeds):
@@ -406,7 +406,7 @@ def to_msgs(raw, me_id):
     for m in reversed(raw):
         ts = datetime.fromisoformat(m["timestamp"]).astimezone()
         when = ts.strftime("%H:%M") if ts.date() == datetime.now().date() else ts.strftime("%d/%m")
-        if m.get("type") in SYSTEM_TYPES:
+        if (m.get("type") or 0) not in NORMAL_TYPES:
             out.append((SYS, system_text(m), when, None))
             continue
         author = ME if m["author"]["id"] == me_id else remember(m["author"])
@@ -414,7 +414,8 @@ def to_msgs(raw, me_id):
         if eb := embed_text(m.get("embeds") or []):
             text = (text + "\n" if text else "") + "\n".join("> " + ln for ln in eb.split("\n"))
         if not text and not m.get("attachments"):
-            text = "[sticker]" if m.get("sticker_items") else "[system message]"
+            text = ("[sticker]" if m.get("sticker_items")
+                    else "[embed]" if m.get("embeds") else "[empty message]")
         urls = [a["url"] for a in m.get("attachments", [])] or [None]
         out.append((author, text, when, urls[0]))
         out += [(author, "", when, u) for u in urls[1:]]  # one line per extra attachment
