@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 # contains a real Discord token — never commit
 *.har
+.env

@@ -67,6 +67,7 @@ SERVERS = {
     },
 }
 REPLIES = ["fr", "lol", "wait what", "true", "ok bet", "send the link", "brb", "hmm idk about that"]
+FRIEND_REQUESTS = [{"name": "rae", "direction": "incoming"}, {"name": "deko", "direction": "incoming"}]
 HELP = "tab focus · / commands · ctrl+v paste image/files · click names & files"
 COMMANDS = {"join": ("<#channel|@user>", "open a channel or DM"), "upload": ("", "pick files to attach"),
             "status": ("<online|idle|dnd|invisible>", "set your status"), "quit": ("", "exit tuicord")}
@@ -92,6 +93,14 @@ def super_properties():
             "client_launch_id": str(uuid.uuid4()), "launch_signature": str(uuid.uuid4()),
             "client_heartbeat_session_id": str(uuid.uuid4()), "client_app_state": "focused"}
 
+
+# load .env if present (no dependency needed for KEY=VALUE lines)
+_env = Path(__file__).resolve().parent / ".env"
+if _env.is_file():
+    for _line in _env.read_text().splitlines():
+        if "=" in _line and not _line.lstrip().startswith("#"):
+            _k, _, _v = _line.partition("=")
+            os.environ.setdefault(_k.strip(), _v.strip())
 
 SUPER = super_properties()  # one identity per run, shared by every request
 XSUPER = base64.b64encode(json.dumps(SUPER, separators=(",", ":")).encode()).decode()
@@ -266,7 +275,7 @@ CAPTCHA_PAGE = """<!doctype html><meta charset=utf-8><title>tuicord · captcha</
 <body style="font-family:system-ui;display:flex;flex-direction:column;align-items:center;gap:1rem;padding:3rem">
 <h3>Discord wants a captcha. Solve it, then return to the terminal.</h3>
 <div class="h-captcha" data-sitekey="{sitekey}" data-callback="onSolve"></div>
-<script>function onSolve(t){{fetch("/done?token="+encodeURIComponent(t)).then(()=>{{document.body.innerHTML="<h3>Done — back to tuicord.</h3>"}})}}</script>"""
+<script>function onSolve(t){{fetch("/done",{{method:"POST",body:t}}).then(()=>{{document.body.innerHTML="<h3>Done — closing…</h3>";setTimeout(()=>window.close(),500)}})}}</script>"""
 
 
 def solve_captcha(sitekey):
@@ -277,16 +286,17 @@ def solve_captcha(sitekey):
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path.startswith("/done"):
-                got["token"] = parse_qs(urlparse(self.path).query).get("token", [""])[0]
-                done.set()
-                body = b"ok"
-            else:
-                body = page
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(page)
+
+        def do_POST(self):
+            got["token"] = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            done.set()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
 
         def log_message(self, *a):
             pass
@@ -299,7 +309,7 @@ def solve_captcha(sitekey):
     return got.get("token")
 
 
-def api(token, path, body=None, files=()):
+def api(token, path, body=None, files=(), method=None):
     """Call a Discord REST endpoint as the user: GET, or POST when body is given. Retries when rate limited."""
     headers = {"Authorization": token, "User-Agent": UA, "Accept": "*/*",
                "Accept-Language": f"{LOCALE},en;q=0.9", "X-Super-Properties": XSUPER,
@@ -310,7 +320,7 @@ def api(token, path, body=None, files=()):
         data, headers["Content-Type"] = encode_multipart(body or {}, files)
     elif body is not None:
         data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
-    req = urllib.request.Request(API + path, data=data, headers=headers)
+    req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
     for _ in range(3):
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
@@ -332,9 +342,10 @@ def api(token, path, body=None, files=()):
                 headers["X-Captcha-Key"] = key
                 if info.get("captcha_rqtoken"):
                     headers["X-Captcha-Rqtoken"] = info["captcha_rqtoken"]
-                req = urllib.request.Request(API + path, data=data, headers=headers)
+                req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
                 continue  # retry once with the solved captcha
-            raise RuntimeError(f"HTTP {e.code}: {detail[:300]}") from None
+            msg = info.get("message") or detail[:300]
+            raise RuntimeError(f"HTTP {e.code}: {msg}") from None
     raise RuntimeError("rate limited by Discord, try again in a bit")
 
 
@@ -469,6 +480,10 @@ class Consent(Screen):
             yield Static(Text.assemble(btn("enter  continue", "screen.accept", "bold reverse green"), "   ",
                                          btn("esc  quit", "screen.quit", "reverse bright_black")))
 
+    def on_mount(self):
+        if os.environ.get("DISCORD_TOKEN"):
+            self.action_accept()
+
     def on_input_submitted(self, event):
         event.stop()  # keep it away from the chat's submit handler
         self.action_accept()
@@ -568,12 +583,143 @@ class Profile(ModalScreen):
             self.dismiss(self.user)
 
 
+class Friends(ModalScreen):
+    BINDINGS = [("escape", "dismiss", "close")]
+    CSS = """
+    Friends { align: center middle; }
+    #fpanel { width: 50; height: auto; max-height: 80%; border: round ansi_bright_black; background: ansi_default; padding: 1 2; }
+    #fpanel Input { margin: 1 0 0 0; }
+    """
+
+    def compose(self):
+        with Vertical(id="fpanel"):
+            yield Static(id="flist")
+            yield Input(placeholder="add friend by username")
+            yield Static(Text("enter send · esc close", "bright_black"))
+
+    def on_mount(self):
+        self.refresh_list()
+        if self.app.token:
+            self.app.run_worker(lambda: self._reload(), thread=True)
+
+    def refresh_list(self):
+        t = Text.assemble(("Friends\n", "bold"))
+        incoming = [r for r in self.app.relationships if r["direction"] == "incoming"]
+        if incoming:
+            t.append(f"\nPENDING — {len(incoming)}\n", "bold bright_black")
+            for r in incoming:
+                name = r["name"]
+                t.append_text(dot(name) if name in USERS else Text("· ", "bright_black"))
+                t.append(f" {name}  ")
+                t.append("✓ accept", Style(bold=True, color="green",
+                         meta={"@click": f"screen.accept({name!r})"}))
+                t.append("  ")
+                t.append("✗ decline", Style(bold=True, color="red",
+                         meta={"@click": f"screen.reject({name!r})"}))
+                t.append("\n")
+        outgoing = [r for r in self.app.relationships if r["direction"] == "outgoing"]
+        if outgoing:
+            t.append(f"\nSENT — {len(outgoing)}\n", "bold bright_black")
+            for r in outgoing:
+                t.append(f"  {r['name']}  ")
+                t.append("pending…", "italic bright_black")
+                t.append("  ")
+                t.append("✗ cancel", Style(color="red",
+                         meta={"@click": f"screen.reject({r['name']!r})"}))
+                t.append("\n")
+        if not incoming and not outgoing:
+            t.append("\nno pending requests\n", "bright_black")
+        t.append("\nADD FRIEND\n", "bold bright_black")
+        self.query_one("#flist", Static).update(t)
+
+    def on_input_submitted(self, event):
+        event.stop()
+        name = event.value.strip()
+        if not name:
+            return
+        event.input.clear()
+        if self.app.token:
+            self.app.run_worker(lambda: self._send(name), thread=True)
+        else:
+            self.app.relationships.append({"name": name, "direction": "outgoing"})
+            self.refresh_list()
+            self.app.refresh_header()
+            self.app.notify(f"friend request sent to {name}")
+
+    def _send(self, uname):
+        try:
+            api(self.app.token, "/users/@me/relationships", {"username": uname, "discriminator": None})
+            self.app.call_from_thread(self.app.notify, f"friend request sent to {uname}")
+            self._reload()
+        except RuntimeError as e:
+            self.app.call_from_thread(self.app.notify, f"couldn't send: {e}", severity="error")
+
+    def action_accept(self, name):
+        rel = next((r for r in self.app.relationships if r["name"] == name and r["direction"] == "incoming"), None)
+        if not rel:
+            return
+        if self.app.token:
+            self.app.run_worker(lambda: self._do_accept(rel), thread=True)
+        else:
+            self.app.relationships.remove(rel)
+            self.refresh_list()
+            self.app.refresh_header()
+            self.app.notify(f"you're now friends with {name}")
+
+    def _do_accept(self, rel):
+        try:
+            api(self.app.token, f"/users/@me/relationships/{rel['id']}", {}, method="PUT")
+            self.app.call_from_thread(self.app.notify, f"you're now friends with {rel['name']}")
+            self._reload()
+        except RuntimeError as e:
+            self.app.call_from_thread(self.app.notify, f"couldn't accept: {e}", severity="error")
+
+    def action_reject(self, name):
+        rel = next((r for r in self.app.relationships if r["name"] == name), None)
+        if not rel:
+            return
+        if self.app.token:
+            self.app.run_worker(lambda: self._do_reject(rel), thread=True)
+        else:
+            self.app.relationships.remove(rel)
+            self.refresh_list()
+            self.app.refresh_header()
+
+    def _do_reject(self, rel):
+        try:
+            api(self.app.token, f"/users/@me/relationships/{rel['id']}", method="DELETE")
+            self._reload()
+        except RuntimeError as e:
+            self.app.call_from_thread(self.app.notify, f"couldn't remove: {e}", severity="error")
+
+    def _reload(self):
+        try:
+            raw = api(self.app.token, "/users/@me/relationships")
+        except Exception:
+            return
+        rels = [{"name": remember(r["user"]),
+                 "direction": {3: "incoming", 4: "outgoing"}[r["type"]],
+                 "id": r["id"]}
+                for r in raw if r["type"] in (3, 4)]
+        def apply():
+            self.app.relationships = rels
+            self.app.refresh_header()
+            self.refresh_list()
+        self.app.call_from_thread(apply)
+
+    def on_click(self, event):
+        if event.widget is self:
+            self.dismiss()
+
+
 class Tuicord(App):
     AUTO_FOCUS = "Input"
     BINDINGS = [Binding("ctrl+v", "paste_clipboard", priority=True), ("escape", "clear_attachments")]
     CSS = """
     Screen { background: ansi_default; }
     #sidebar { width: 24; max-width: 45%; border-right: solid ansi_bright_black; }
+    #header { height: auto; max-height: 2; padding: 0 1; border-bottom: solid ansi_bright_black; background: ansi_default; }
+    Horizontal { height: 1fr; }
     #side { background: ansi_default; padding: 0 1; height: 1fr; scrollbar-size: 0 0; overflow-x: hidden; }
     #side > .tree--cursor { background: ansi_bright_black; text-style: bold; }
     #side > .tree--guides, #side > .tree--guides-hover, #side > .tree--guides-selected { color: ansi_bright_black; }
@@ -603,6 +749,7 @@ class Tuicord(App):
                 self.branches[server] = self.branches["Servers"].add("", expand=True)
             for ch in chans:
                 self.nodes[server, ch] = self.branches[server].add_leaf("", data=(server, ch))
+        yield Static(id="header")
         with Horizontal():
             with Vertical(id="sidebar"):
                 yield tree
@@ -619,24 +766,29 @@ class Tuicord(App):
         self.query_one(RichLog).can_focus = False
         self.pending, self.token, self.channel_ids = [], None, {}
         self.by_cid, self.last_ids, self.ws, self.seq, self.typing_timer = {}, {}, None, None, None
+        self.relationships = list(FRIEND_REQUESTS)
         self.unread = dict.fromkeys(self.nodes, 0)
         self.unread["work", "dev"] = 1  # demo: open #dev to see the NEW divider
         self.unread[DMS, "deko"] = 1
         self.channel = (None, None)
         self.join(("gamers", "general"))
         self.refresh_me()
+        self.refresh_header()
         self.push_screen(Consent(), self.start)
 
     def start(self, login):
         self.query_one(Input).focus()
         if not login:
-            self.set_interval(12, self.random_incoming)  # demo: messages and status changes arrive
+            self.set_interval(12, self.random_incoming)
             return
         self.token, me = login
         self.me_id = me["id"]
+        self.relationships = []
+        self.refresh_header()
         self.notify(f"logged in as {me.get('global_name') or me['username']}")
         self.query_one("#log", RichLog).clear().write(Text("loading DMs…", "bright_black"))
         self.run_worker(self.load_dms, thread=True)
+        self.run_worker(self.load_friends, thread=True)
 
     # --- real Discord ------------------------------------------------------------
     def load_dms(self):
@@ -927,6 +1079,42 @@ class Tuicord(App):
         self.me_width = me.cell_len
         self.query_one("#me", Static).update(me)
         self.call_after_refresh(self.fit_sidebar)
+
+    def refresh_header(self):
+        left = Text.assemble(("(", "bright_blue"), ("● ●", ""), (")", "bright_blue"), ("  tuicord", "bold bright_blue"))
+        n = sum(1 for r in self.relationships if r["direction"] == "incoming")
+        label = f"Friends ({n})" if n else "Friends"
+        style = Style(bold=True, color="yellow" if n else "bright_black",
+                      meta={"@click": "app.friends"})
+        right = Text(label, style)
+        w = self.size.width - 2
+        gap = max(1, w - left.cell_len - right.cell_len)
+        out = Text()
+        out.append_text(left)
+        out.append(" " * gap)
+        out.append_text(right)
+        self.query_one("#header", Static).update(out)
+
+    def on_resize(self):
+        if hasattr(self, "relationships"):
+            self.refresh_header()
+
+    def action_friends(self):
+        self.push_screen(Friends())
+
+    def load_friends(self):
+        try:
+            raw = api(self.token, "/users/@me/relationships")
+        except Exception:
+            return
+        rels = [{"name": remember(r["user"]),
+                 "direction": {3: "incoming", 4: "outgoing"}[r["type"]],
+                 "id": r["id"]}
+                for r in raw if r["type"] in (3, 4)]
+        def apply():
+            self.relationships = rels
+            self.refresh_header()
+        self.call_from_thread(apply)
 
     def divider(self, log):
         w = max(log.scrollable_content_region.width, 20) - 6
